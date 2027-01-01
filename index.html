@@ -1,0 +1,68 @@
+<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Delay Stereo</title>
+<meta name="claude:search" content="Efek delay stereo untuk file audio atau mikrofon, dengan tap tempo, feedback, ping-pong, filter, mix, dan volume output. Tampilannya seperti pedal efek gitar.">
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;700&display=swap');
+:root{--bg:#dfe8e6;--p:#f7fbfa;--t:#10302e;--a:#0b7a75;--b:#c2410c;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);color-scheme:light}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#081a19;--p:#102a28;--t:#e1f2ef;--a:#4fd1c5;--b:#ffa45c;color-scheme:dark}}
+:root[data-theme=dark]{--bg:#081a19;--p:#102a28;--t:#e1f2ef;--a:#4fd1c5;--b:#ffa45c;color-scheme:dark}
+body{margin:0;background:var(--bg);color:var(--t);font:500 15px 'Chakra Petch',system-ui,sans-serif}
+main{max-width:430px;margin:auto;padding:14px}h1{margin:0 0 10px;font-size:26px}
+section{background:var(--p);border-radius:14px;padding:12px;margin-bottom:10px}
+button,select,input[type=file]{font:inherit;color:var(--t)}
+button,select{background:var(--bg);border:2px solid var(--a);border-radius:8px;padding:10px}
+button[aria-pressed=true]{background:var(--a);color:var(--p)}
+.r{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.r>*{flex:1;min-width:0}
+label{display:block;margin:8px 0}output{float:right;color:var(--a)}
+input[type=range]{width:100%;accent-color:var(--a);height:30px}
+#tap{width:100%;padding:22px;font-size:22px;border-color:var(--b);border-radius:40px}
+svg{width:100%;height:90px}audio{width:100%;margin-top:8px}
+</style></head><body><main>
+<h1>Delay Stereo</h1>
+<section><svg id="v" viewBox="0 0 400 90" preserveAspectRatio="none" role="img" aria-label="Pola gema kiri dan kanan"></svg><small>Atas: kiri. Bawah: kanan. Rentang 4 detik.</small></section>
+<section><b>Sumber suara</b><label><input type="file" id="file" accept="audio/*"></label>
+<div class="r"><button id="mic" aria-pressed="false">Mikrofon</button><button id="test">Bunyi tes</button></div>
+<audio id="au" controls loop></audio><small id="msg">Pakai headphone saat memakai mikrofon agar tidak feedback.</small></section>
+<section><button id="tap">Tap tempo</button><div id="ctl"></div>
+<div class="r"><label>Not kiri<select id="dl"></select></label><label>Not kanan<select id="dr"></select></label></div>
+<div class="r"><button id="pp" aria-pressed="false">Ping-pong</button><button id="by" aria-pressed="false">Bypass</button></div></section>
+</main><script>
+const $=i=>document.getElementById(i);
+const C=[['time','Time',100,2000,500,' ms'],['fb','Feedback',0,90,40,'%'],['mix','Mix',0,100,35,'%'],['out','Volume out',0,150,100,'%'],['lc','Low cut',20,1000,100,' Hz'],['hc','High cut',1000,16000,7000,' Hz']];
+let V={},pp=false,by=false,ctx,n,taps=[],stream,mic;
+for(const[k,name,min,max,d,u]of C){V[k]=d;$('ctl').insertAdjacentHTML('beforeend',`<label>${name}<output id="o_${k}"></output><input type="range" id="${k}" min="${min}" max="${max}" value="${d}"></label>`);$(k).oninput=e=>{V[k]=+e.target.value;up()}}
+for(const[id,d]of[['dl',1],['dr',.75]]){for(const[t,m]of[['1/4',1],['1/8 bertitik',.75],['1/4 triplet',.6667],['1/8',.5],['1/16',.25],['1/2',2]])$(id).add(new Option(t,m,m==d,m==d));$(id).onchange=up}
+const times=()=>['dl','dr'].map(i=>Math.min(4,V.time/1000*$(i).value));
+let blink,period;
+function pulse(sync){let p=V.time;while(p<334)p*=2;if(!sync&&p===period)return;period=p;blink?.cancel();blink=$('tap').animate([{background:'var(--b)',color:'var(--p)',boxShadow:'0 0 18px var(--b)'},{background:'var(--bg)',color:'var(--t)',boxShadow:'none',offset:.35},{background:'var(--bg)',color:'var(--t)',boxShadow:'none'}],{duration:p,iterations:Infinity})}
+function up(){
+ pulse();
+ for(const[k,,,,,u]of C)$('o_'+k).textContent=V[k]+u+(k=='time'?' / '+Math.round(60000/V.time)+' BPM':'');
+ const T=times(),f=V.fb/100,m=V.mix/100;let s='<line x1="0" x2="400" y1="45" y2="45" stroke="var(--t)" opacity=".3"/>';
+ T.forEach((t,c)=>{let g=1;for(let i=1;i*t<=4&&g>.03;i++){const ch=pp?(i+1)%2:c;if(pp&&c)break;const h=40*g,x=i*(pp?T[0]:t)*100;s+=`<rect x="${x-3}" y="${ch?47:43-h}" width="5" height="${h}" fill="var(${ch?'--b':'--a'})"/>`;g*=f}});
+ $('v').innerHTML=s;
+ if(!ctx)return;const now=ctx.currentTime,set=(p,v)=>p.setTargetAtTime(v,now,.03);
+ n.d.forEach((d,i)=>{set(d.delayTime,T[i]);set(n.lp[i].frequency,V.hc);set(n.hp[i].frequency,V.lc);set(n.self[i].gain,pp?0:f);set(n.cross[i].gain,pp?f:0)});
+ set(n.inR.gain,pp?0:1);set(n.dry.gain,by?1:Math.cos(m*Math.PI/2));set(n.wet.gain,by?0:Math.sin(m*Math.PI/2));set(n.out.gain,V.out/100)
+}
+function init(){
+ if(ctx){ctx.resume();return}
+ ctx=new AudioContext();const G=()=>ctx.createGain(),inp=G();inp.channelCount=2;inp.channelCountMode='explicit';
+ const sp=ctx.createChannelSplitter(2),mg=ctx.createChannelMerger(2),lim=ctx.createDynamicsCompressor();lim.threshold.value=-3;lim.ratio.value=20;
+ n={inp,dry:G(),wet:G(),out:G(),inR:G(),d:[],lp:[],hp:[],self:[],cross:[]};
+ for(let i=0;i<2;i++){n.d[i]=ctx.createDelay(4.1);for(const[a,type]of[['lp','lowpass'],['hp','highpass']]){const q=n[a][i]=ctx.createBiquadFilter();q.type=type;q.Q.value=-3}n.self[i]=G();n.cross[i]=G()}
+ inp.connect(sp);sp.connect(n.d[0],0);sp.connect(n.inR,1);n.inR.connect(n.d[1]);
+ n.d.forEach((d,i)=>{d.connect(n.lp[i]).connect(n.hp[i]);n.hp[i].connect(mg,0,i);n.hp[i].connect(n.self[i]).connect(d);n.hp[i].connect(n.cross[i]).connect(n.d[1-i])});
+ inp.connect(n.dry).connect(n.out);mg.connect(n.wet).connect(n.out);n.out.connect(lim).connect(ctx.destination);
+ ctx.createMediaElementSource($('au')).connect(inp);up()
+}
+$('file').onchange=e=>{const f=e.target.files[0];if(!f)return;init();$('au').src=URL.createObjectURL(f);$('au').play().catch(()=>$('msg').textContent='Tekan tombol putar untuk mulai.')};
+$('au').onplay=init;
+$('test').onclick=()=>{init();const o=ctx.createOscillator(),g=ctx.createGain(),t=ctx.currentTime;o.type='triangle';o.frequency.value=440;g.gain.setValueAtTime(.6,t);g.gain.exponentialRampToValueAtTime(.001,t+.18);o.connect(g).connect(n.inp);o.start(t);o.stop(t+.2)};
+$('mic').onclick=async()=>{const b=$('mic');
+ if(stream){stream.getTracks().forEach(t=>t.stop());mic.disconnect();stream=null;b.setAttribute('aria-pressed',false);return}
+ try{init();stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});mic=ctx.createMediaStreamSource(stream);mic.connect(n.inp);b.setAttribute('aria-pressed',true);$('msg').textContent='Mikrofon aktif.'}
+ catch(e){$('msg').textContent='Mikrofon tidak tersedia di sini. Coba buka di browser Chrome, atau pakai file audio.'}};
+$('tap').onclick=()=>{const t=performance.now();if(taps.length&&t-taps.at(-1)>2200)taps=[];taps.push(t);taps=taps.slice(-5);if(taps.length>1){V.time=Math.round(Math.max(100,Math.min(2000,(t-taps[0])/(taps.length-1))));$('time').value=V.time;up()}pulse(true)};
+for(const id of['pp','by'])$(id).onclick=()=>{if(id=='pp')pp=!pp;else by=!by;$(id).setAttribute('aria-pressed',id=='pp'?pp:by);up()};
+up();
+</script></body></html>
