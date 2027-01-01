@@ -1,0 +1,283 @@
+name: Buat APK Native
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.13' }
+      - name: Tulis kode
+        run: |
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          EOF
+          mkdir -p app
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.11.1' }
+          android {
+            namespace 'com.contoh.delaynative'
+            compileSdk 35
+            defaultConfig {
+              applicationId 'com.contoh.delaynative'
+              minSdk 24
+              targetSdk 35
+              versionCode 1
+              versionName '1.0'
+              externalNativeBuild { cmake { arguments '-DANDROID_STL=c++_shared' } }
+            }
+            buildFeatures { prefab true }
+            externalNativeBuild { cmake { path 'CMakeLists.txt'; version '3.22.1' } }
+          }
+          dependencies { implementation 'com.google.oboe:oboe:1.9.3' }
+          EOF
+          mkdir -p app
+          cat > app/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.22.1)
+          project(delay CXX)
+          find_package(oboe REQUIRED CONFIG)
+          add_library(delay SHARED delay.cpp)
+          target_link_libraries(delay oboe::oboe)
+          target_link_options(delay PRIVATE "-Wl,-z,max-page-size=16384")
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <application android:label="Delay Native" android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          mkdir -p app
+          cat > app/delay.cpp <<'EOF'
+          #include <jni.h>
+          #include <oboe/Oboe.h>
+          #include <atomic>
+          #include <algorithm>
+          #include <cmath>
+          #include <cstdio>
+          #include <vector>
+          // 0 timeL, 1 timeR, 2 feedback, 3 mix, 4 volume, 5 lowcut, 6 highcut, 7 pingpong, 8 bypass
+          static std::atomic<float> P[9];
+          struct Engine : oboe::AudioStreamDataCallback {
+            std::shared_ptr<oboe::AudioStream> in, out;
+            std::vector<float> buf[2], tmp;
+            int w = 0, size = 0, ich = 1;
+            float t[2] = {0, 0}, lp[2] = {0, 0}, hp[2] = {0, 0};
+            bool start() {
+              oboe::AudioStreamBuilder o;
+              o.setPerformanceMode(oboe::PerformanceMode::LowLatency)->setSharingMode(oboe::SharingMode::Exclusive)
+               ->setFormat(oboe::AudioFormat::Float)->setFormatConversionAllowed(true)
+               ->setChannelCount(2)->setChannelConversionAllowed(true)->setDataCallback(this);
+              if (o.openStream(out) != oboe::Result::OK) return false;
+              oboe::AudioStreamBuilder i;
+              i.setDirection(oboe::Direction::Input)->setPerformanceMode(oboe::PerformanceMode::LowLatency)
+               ->setSharingMode(oboe::SharingMode::Exclusive)->setFormat(oboe::AudioFormat::Float)
+               ->setFormatConversionAllowed(true)->setChannelCount(2)->setSampleRate(out->getSampleRate())
+               ->setSampleRateConversionQuality(oboe::SampleRateConversionQuality::Medium)
+               ->setInputPreset(oboe::InputPreset::VoicePerformance);
+              if (i.openStream(in) != oboe::Result::OK) return false;
+              ich = in->getChannelCount();
+              size = out->getSampleRate() * 4 + 4;
+              for (auto &b : buf) b.assign(size, 0);
+              tmp.assign(8192 * ich, 0);
+              out->setBufferSizeInFrames(out->getFramesPerBurst() * 2);
+              return in->requestStart() == oboe::Result::OK && out->requestStart() == oboe::Result::OK;
+            }
+            void stop() { if (out) out->close(); if (in) in->close(); out.reset(); in.reset(); }
+            oboe::DataCallbackResult onAudioReady(oboe::AudioStream *s, void *data, int32_t n) override {
+              float *o = static_cast<float *>(data);
+              int m = std::min<int>(n, 8192);
+              // drop backlog so latency does not grow
+              auto avail = in->getAvailableFrames();
+              if (avail && avail.value() > m * 3) in->read(tmp.data(), std::min<int>(avail.value() - m * 2, 8192), 0);
+              auto r = in->read(tmp.data(), m, 0);
+              int got = r ? r.value() : 0;
+              float sr = s->getSampleRate();
+              float fb = P[2], mix = P[3], vol = P[4];
+              float a = 1 - std::exp(-6.2832f * P[6] / sr), c = 1 - std::exp(-6.2832f * P[5] / sr);
+              bool pp = P[7] > 0.5f, by = P[8] > 0.5f;
+              float dryG = by ? 1 : std::cos(mix * 1.5708f), wetG = by ? 0 : std::sin(mix * 1.5708f);
+              for (int k = 0; k < n; k++) {
+                float x[2] = {0, 0}, d[2];
+                if (k < got) { x[0] = tmp[k * ich]; x[1] = tmp[k * ich + (ich > 1 ? 1 : 0)]; }
+                for (int h = 0; h < 2; h++) {
+                  float target = std::min(P[h].load() * sr / 1000, size - 4.f);
+                  t[h] += (target - t[h]) * 0.0005f;
+                  float pos = w - std::max(t[h], 1.f);
+                  if (pos < 0) pos += size;
+                  int i0 = (int)pos % size;
+                  float f = pos - (int)pos;
+                  float y = buf[h][i0] * (1 - f) + buf[h][(i0 + 1) % size] * f;
+                  lp[h] += a * (y - lp[h]);
+                  hp[h] += c * (lp[h] - hp[h]);
+                  d[h] = lp[h] - hp[h];
+                }
+                buf[0][w] = pp ? (x[0] + x[1]) * 0.5f + d[1] * fb : x[0] + d[0] * fb;
+                buf[1][w] = pp ? d[0] * fb : x[1] + d[1] * fb;
+                for (int h = 0; h < 2; h++)
+                  o[k * 2 + h] = std::max(-1.f, std::min(1.f, (x[h] * dryG + d[h] * wetG) * vol));
+                w = (w + 1) % size;
+              }
+              return oboe::DataCallbackResult::Continue;
+            }
+          };
+          static Engine *e = nullptr;
+          #define JNI(r, n) extern "C" JNIEXPORT r JNICALL Java_com_contoh_delaynative_MainActivity_##n
+          JNI(void, set)(JNIEnv *, jobject, jint i, jfloat v) { P[i] = v; }
+          JNI(void, stop)(JNIEnv *, jobject) { if (e) { e->stop(); delete e; e = nullptr; } }
+          JNI(jboolean, start)(JNIEnv *env, jobject o) {
+            Java_com_contoh_delaynative_MainActivity_stop(env, o);
+            e = new Engine();
+            if (e->start()) return true;
+            Java_com_contoh_delaynative_MainActivity_stop(env, o);
+            return false;
+          }
+          JNI(jstring, info)(JNIEnv *env, jobject) {
+            char s[96] = "Berhenti";
+            if (e && e->out && e->in) {
+              auto a = e->out->calculateLatencyMillis();
+              auto b = e->in->calculateLatencyMillis();
+              if (a && b) snprintf(s, sizeof s, "Latensi perkiraan: %.0f ms, input %d channel", a.value() + b.value(), e->ich);
+              else snprintf(s, sizeof s, "Aktif, input %d channel", e->ich);
+            }
+            return env->NewStringUTF(s);
+          }
+          EOF
+          mkdir -p app/src/main/java/com/contoh/delaynative
+          cat > app/src/main/java/com/contoh/delaynative/MainActivity.java <<'EOF'
+          package com.contoh.delaynative;
+          import android.app.Activity;
+          import android.os.*;
+          import android.view.View;
+          import android.widget.*;
+          import java.util.function.IntConsumer;
+          public class MainActivity extends Activity {
+            static { System.loadLibrary("delay"); }
+            native void set(int i, float v);
+            native boolean start();
+            native void stop();
+            native String info();
+            LinearLayout root, box; Button tap, power; TextView status; SeekBar time;
+            Spinner left, right; boolean on; int ms = 500; long last; float avg;
+            Handler h = new Handler(Looper.getMainLooper());
+            float[] notes = {1f, 0.75f, 0.6667f, 0.5f, 0.25f, 2f};
+            Runnable blink = new Runnable() { public void run() {
+              int p = ms; while (p < 334) p *= 2;
+              tap.setBackground(bg(0xffffa45c, 90));
+              h.postDelayed(() -> tap.setBackground(bg(0xff1d4744, 90)), 90);
+              h.postDelayed(this, p);
+            }};
+            Runnable poll = new Runnable() { public void run() { status.setText(info()); h.postDelayed(this, 1000); }};
+            protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              root = new LinearLayout(this); root.setOrientation(1); root.setPadding(36, 48, 36, 48); box = root;
+              getWindow().getDecorView().setBackgroundColor(0xff081a19);
+              TextView title = text("DELAY STEREO", 28, 0xff4fd1c5); title.setGravity(17);
+              ScrollView sv = new ScrollView(this); sv.addView(root); setContentView(sv);
+              section("Audio");
+              power = button("Mulai", v -> toggle());
+              status = text("", 13, 0xff9fc5c1);
+              section("Tempo");
+              tap = button("Tap tempo", v -> tapped());
+              tap.setTextSize(22); tap.getLayoutParams().height = 180;
+              time = slider("Time", " ms", 100, 2000, 500, x -> { ms = x; times(); });
+              section("Efek");
+              slider("Feedback", "%", 0, 90, 40, x -> set(2, x / 100f));
+              slider("Mix", "%", 0, 100, 100, x -> set(3, x / 100f));
+              slider("Volume out", "%", 0, 150, 100, x -> set(4, x / 100f));
+              slider("Low cut", " Hz", 20, 1000, 100, x -> set(5, x));
+              slider("High cut", " Hz", 1000, 16000, 7000, x -> set(6, x));
+              section("Pola gema");
+              left = spinner("Not kiri", 0); right = spinner("Not kanan", 1);
+              toggleBox("Ping-pong", 7); toggleBox("Bypass", 8);
+              times(); blink.run(); poll.run();
+            }
+            Button button(String s, View.OnClickListener l) {
+              Button x = new Button(this); x.setText(s); x.setOnClickListener(l); x.setAllCaps(false); x.setTextColor(-1);
+              x.setBackground(bg(0xff0b7a75, 90));
+              box.addView(x, new LinearLayout.LayoutParams(-1, 130)); return x;
+            }
+            android.graphics.drawable.GradientDrawable bg(int color, int radius) {
+              android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable();
+              g.setColor(color); g.setCornerRadius(radius); return g;
+            }
+            TextView text(String s, int sp, int color) {
+              TextView t = new TextView(this); t.setText(s); t.setTextSize(sp); t.setTextColor(color);
+              t.setPadding(0, 20, 0, 4); box.addView(t); return t;
+            }
+            void section(String name) {
+              box = new LinearLayout(this); box.setOrientation(1); box.setPadding(36, 20, 36, 32);
+              box.setBackground(bg(0xff102a28, 36));
+              LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2); lp.topMargin = 28;
+              root.addView(box, lp); text(name, 18, 0xffffa45c);
+            }
+            void label(String s) { text(s, 15, 0xffe1f2ef); }
+            SeekBar slider(String name, String unit, int min, int max, int def, IntConsumer f) {
+              TextView t = text("", 15, 0xffe1f2ef);
+              SeekBar s = new SeekBar(this); s.setMax(max - min); s.setPadding(30, 16, 30, 16); box.addView(s);
+              android.content.res.ColorStateList tint = android.content.res.ColorStateList.valueOf(0xff4fd1c5);
+              s.setProgressTintList(tint); s.setThumbTintList(tint);
+              s.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                public void onProgressChanged(SeekBar a, int p, boolean u) { t.setText(name + ": " + (p + min) + unit); f.accept(p + min); }
+                public void onStartTrackingTouch(SeekBar a) {}
+                public void onStopTrackingTouch(SeekBar a) {}
+              });
+              s.setProgress(def - min); t.setText(name + ": " + def + unit); f.accept(def); return s;
+            }
+            Spinner spinner(String name, int sel) {
+              label(name);
+              Spinner s = new Spinner(this);
+              s.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
+                new String[]{"1/4", "1/8 bertitik", "1/4 triplet", "1/8", "1/16", "1/2"}));
+              s.setSelection(sel); s.setBackground(bg(0xff1d4744, 24)); box.addView(s, new LinearLayout.LayoutParams(-1, 120));
+              s.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                public void onItemSelected(AdapterView<?> a, View v, int p, long id) { times(); }
+                public void onNothingSelected(AdapterView<?> a) {}
+              });
+              return s;
+            }
+            void toggleBox(String name, int i) {
+              Switch s = new Switch(this); s.setText(name); s.setPadding(0, 24, 0, 0); s.setTextSize(16); box.addView(s);
+              s.setOnCheckedChangeListener((v, c) -> set(i, c ? 1 : 0));
+            }
+            void times() {
+              if (left == null || right == null) return;
+              set(0, ms * notes[left.getSelectedItemPosition()]);
+              set(1, ms * notes[right.getSelectedItemPosition()]);
+            }
+            void tapped() {
+              long now = SystemClock.elapsedRealtime(), gap = now - last; last = now;
+              if (gap > 2200 || gap < 100) { avg = 0; return; }
+              avg = avg == 0 ? gap : (avg + gap) / 2;
+              time.setProgress(Math.min(2000, Math.round(avg)) - 100);
+              h.removeCallbacksAndMessages(null); blink.run(); poll.run();
+            }
+            void toggle() {
+              if (on) { stop(); on = false; }
+              else if (checkSelfPermission("android.permission.RECORD_AUDIO") != 0) {
+                requestPermissions(new String[]{"android.permission.RECORD_AUDIO"}, 1); return;
+              } else { on = start(); if (!on) Toast.makeText(this, "Audio gagal dibuka", 1).show(); }
+              power.setText(on ? "Berhenti" : "Mulai");
+            }
+            protected void onStop() { super.onStop(); if (on) toggle(); }
+          }
+          EOF
+      - name: Build
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: delay-native-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
