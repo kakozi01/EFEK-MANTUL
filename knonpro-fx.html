@@ -1,0 +1,168 @@
+<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>KNONpro FX</title>
+<meta name="claude:search" content="Versi coba multi-efek audio dengan delay stereo, hall reverb, plate reverb, dan harmoni vokal. Suara berasal dari file audio, mikrofon, atau bunyi tes, dengan knob putar dan bypass.">
+<style>
+:root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);color-scheme:dark;--c:#22d3ee}
+body{margin:0;background:linear-gradient(#111a36,#05060c) #05060c;color:#fff;font:15px system-ui,sans-serif;touch-action:pan-y}
+main{max-width:420px;margin:auto;padding:14px;text-align:center}h1{margin:4px 0}small,footer{color:#8b95b5}
+.g{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0}
+button{font:inherit;color:#fff;background:#151b2e;border:2px solid var(--k,#fff);border-radius:14px;padding:12px}
+button[aria-pressed=true]{background:var(--k,#fff);color:#05060c}
+.k{touch-action:none;cursor:ns-resize;user-select:none}
+.d{width:92px;height:92px;margin:auto;border-radius:50%;display:grid;place-items:center;font-size:14px;background:radial-gradient(#05060c 57%,transparent 58%),conic-gradient(from 225deg,var(--c) calc(var(--q)*270deg),#232b45 0 270deg,transparent 0)}
+audio,input[type=file]{width:100%;margin-top:8px;color:#8b95b5}footer{margin:16px 0}
+#sheet{position:fixed;left:0;right:0;bottom:0;max-height:75%;overflow:auto;background:#151b2e;border-top:3px solid var(--c);border-radius:18px 18px 0 0;padding:14px 18px calc(18px + env(safe-area-inset-bottom,0px));text-align:center}
+#sheet[hidden]{display:none}#sheet input{width:100%;height:46px;accent-color:var(--c)}#sheet .r{display:flex;gap:8px}#sheet .r button{flex:1;padding:10px 2px}
+@media(orientation:landscape){main{max-width:900px}#knobs{grid-template-columns:repeat(6,1fr)!important}#sheet{max-height:92%}}
+#pads{position:fixed;inset:0;z-index:5;background:#05060cf7;display:flex;flex-direction:column;justify-content:center;gap:14px;padding:24px}#pads[hidden]{display:none}#pads::before{content:"KNONpro FX\A Pilih efek";white-space:pre;font-size:30px;font-weight:700;line-height:1.5}#pads button{padding:20px;font-size:19px}
+</style></head><body><main>
+<h1>KNONpro FX</h1><div id="act" style="font-size:18px;color:var(--c);margin-bottom:6px"></div><small id="st">Pilih sumber suara, lalu pilih efek.</small>
+<div class="g"><button id="test">Bunyi tes</button><button id="mic" aria-pressed="false">Mikrofon</button></div>
+<input type="file" id="file" accept="audio/*"><audio id="au" controls loop></audio>
+<div class="g" id="top" style="grid-template-columns:1fr 1fr 1fr"></div><button id="eqb" style="--k:#fbbf24;width:100%">PEQ input 5 band</button>
+<button id="home" style="--k:#8b95b5;width:100%;margin-bottom:8px">‹ Menu utama</button><div class="r" style="display:flex;gap:8px;margin-bottom:8px"><button id="rcl" style="--k:#34d399;flex:1">Recall</button><button id="sav" style="--k:#fbbf24;flex:1">Save</button></div><div id="pads" hidden></div><button id="tap" style="width:100%;padding:18px;font-size:19px;margin-bottom:10px;--k:var(--c)">Tap tempo</button><div class="g" id="knobs" style="grid-template-columns:1fr 1fr 1fr"></div>
+<div class="g"><button id="by" aria-pressed="false" style="--k:#ef4444">Bypass</button></div>
+<footer>created by KNONpro Audio</footer></main>
+<div id="sheet" role="dialog" hidden></div>
+<script>
+const $=i=>document.getElementById(i);
+const FX=['Delay Stereo','Hall Reverb','Plate Reverb','Harmony Vokal'],COL=['#22d3ee','#a78bfa','#f472b6','#fbbf24'];
+// [nama, min, max, awal, satuan]
+const LC=['Lo Cut',20,500,100,'Hz'],HC=['Hi Cut',1000,18000,8000,'Hz'],LV=['Level',-24,12,0,'dB'];
+const FN=['1/4','1/3','1/2','2/3','3/4','1','5/4','3/2','2','5/2','3'],FV=[.25,1/3,.5,2/3,.75,1,1.25,1.5,2,2.5,3];
+const DEF=[
+ [['Time',1,3000,500,'ms'],['Mode',0,2,0,'',['ST','X','M']],['Factor L',0,10,5,'',FN],['Factor R',0,10,4,'',FN],['Offset L/R',-100,100,0,'ms'],['Lo Cut',10,500,100,'Hz'],['Hi Cut',200,20000,8000,'Hz'],['Feed LoCut',10,500,80,'Hz'],['Feed Left',0,100,35,'%'],['Feed Right',0,100,35,'%'],['Feed HiCut',200,20000,6000,'Hz']],
+ [['Pre Delay',0,200,45,'ms'],['Decay',.2,6,2,'s'],['Size',10,100,68,''],['Damping',1000,16000,12000,'Hz'],['Cess Hi',0,12,4,'dB'],['Diffuse',0,100,70,'%'],LV,LC,['Hi Cut',1000,20000,16000,'Hz'],['Bass Multi',.5,2,1.2,'x'],['Spread',0,100,80,'%'],['Shape',0,100,50,'%'],['Mod Speed',0,100,25,'%']],
+ [['Pre Delay',0,200,30,'ms'],['Decay',.2,6,1.6,'s'],['Size',10,100,45,''],['Damp',1000,16000,14000,'Hz'],['Cess Hi',0,12,4,'dB'],['Diff',0,100,80,'%'],LC,['Hi Cut',1000,20000,16000,'Hz'],['Bass Mult',.5,2,1,'x'],['Xover',100,2000,500,'Hz'],['Mod Depth',0,100,30,'%'],['Mod Speed',0,100,30,'%']],
+ [['Suara 1',-12,12,4,'semiton'],['Suara 2',-12,12,7,'semiton'],['Level Suara 1',0,100,80,'%'],['Level Suara 2',0,100,60,'%'],['Detune',0,30,8,'sen'],['Delay',0,80,15,'ms'],LC,HC,['Spread',0,100,80,'%'],LV]];
+const val=DEF.map(d=>d.map(a=>a[3]));
+let fx=0,by=false,mix=35,vin=0,vout=0,eqs=[],band=0,ctx,node,inp,last=0,stream,src,t=0,ph=0,dl,pre,comb,ap,f,fbf,tR=0,ph2=0;
+const P=n=>{const i=DEF[fx].findIndex(a=>a[0]===n);return i<0?undefined:val[fx][i]};
+const line=n=>({b:new Float32Array(Math.max(n|0,8)),w:0,s:0,l:0,
+ cub(d){const n=this.b.length;let p=this.w-Math.min(Math.max(d,2),n-3);if(p<0)p+=n;const i=p|0,t=p-i,b=this.b,a=b[(i-1+n)%n],c=b[i%n],e=b[(i+1)%n],g=b[(i+2)%n];return c+.5*t*(e-a+t*(2*a-5*c+4*e-g+t*(3*(c-e)+g-a)))},
+ put(x){this.b[this.w]=x;this.w=(this.w+1)%this.b.length},
+ get(d){const n=this.b.length;let p=this.w-Math.min(Math.max(d,1),n-2);if(p<0)p+=n;const i=p|0,r=p-i;return this.b[i%n]*(1-r)+this.b[(i+1)%n]*r}});
+const EQ=[100,300,1000,3000,8000].map(q=>({f:q,g:0,q:1}));
+let hpf=20,hpn;
+function apply(){if(!ctx)return;hpn.frequency.value=hpf>20?hpf:5;inp.gain.value=10**(vin/20);eqs.forEach((n,i)=>{n.frequency.value=EQ[i].f;n.gain.value=EQ[i].g;n.Q.value=EQ[i].q})}
+function reset(){if(!ctx)return;const sr=ctx.sampleRate,two=g=>[g(0),g(1)];
+ dl=two(()=>line(sr*9.2));pre=two(()=>line(sr*.25));f=two(()=>({h:0,l:0,a:0}));fbf=two(()=>({h:0,l:0}));
+ comb=two(()=>Array.from({length:6},()=>line(sr*.12)));
+ ap=two(h=>[5+h*.3,3.6+h*.2,1.7+h*.2,1.1].map(m=>line(sr*m/1000)))}
+function process(e){
+ const I=e.inputBuffer,O=e.outputBuffer,sr=ctx.sampleRate,X=[I.getChannelData(0),I.getChannelData(1)],Y=[O.getChannelData(0),O.getChannelData(1)];
+ const out=10**(vout/20),m=mix/100,dg=by?1:Math.cos(m*1.5708),wg=by?0:Math.sin(m*1.5708)*10**((P('Level')||0)/20);
+ const cf=hz=>1-Math.exp(-6.2832*Math.min(hz,sr*.45)/sr),lc=cf(P('Lo Cut')),hc=cf(P('Hi Cut')),width=(P('Spread')??100)/100;
+ let air=0,ac=0,T,T2,mode,fl,fr,flc,fhc,G,damp,xo,diff,depth,rate,shape,pd,lens;
+ if(fx==0){T=P('Time')*FV[Math.round(P('Factor L'))]*sr/1000;T2=(P('Time')*FV[Math.round(P('Factor R'))]+P('Offset L/R'))*sr/1000;mode=Math.round(P('Mode'));
+  fl=Math.min(.98,P('Feed Left')/100);fr=Math.min(.98,P('Feed Right')/100);flc=cf(P('Feed LoCut'));fhc=cf(P('Feed HiCut'))}
+ else if(fx<3){const size=.4+P('Size')/100*1.4,dec=P('Decay'),bm=P('Bass Mult')??P('Bass Multi'),base=fx==1?[29.7,37.1,41.1,43.7,47.9,53.3]:[17.3,21.1,25.7,28.9,33.1,37.9];
+  lens=[0,1].map(h=>base.map(c=>sr*(c+h*.7)*size/1000));
+  G=lens.map(a=>a.map(n=>[Math.min(.98,10**(-3*n/(dec*sr))),Math.min(.98,10**(-3*n/(dec*bm*sr)))]));
+  damp=(P('Damping')??P('Damp'))>=15900?1:cf(P('Damping')??P('Damp'));air=10**(P('Cess Hi')/20)-1;ac=cf(5000);xo=cf(P('Xover')??500);diff=(P('Diffuse')??P('Diff'))/100*.7;
+  depth=(P('Mod Depth')??30)/100*sr*.0008;rate=(.1+P('Mod Speed')/100*2)/sr;shape=(P('Shape')??50)/100;pd=P('Pre Delay')*sr/1000+1}
+ for(let k=0;k<X[0].length;k++){
+  const x=[X[0][k],X[1][k]],y=[0,0],z=[0,0];
+  for(let h=0;h<2;h++){const q=f[h];q.h+=lc*(x[h]-q.h);q.l+=hc*(x[h]-q.h-q.l);z[h]=q.l}
+  if(fx==0){t+=(T-t)*.0005;tR+=(T2-tR)*.0005;const d=[dl[0].get(t),dl[1].get(tR)],rv=[0,0];
+   for(let h=0;h<2;h++){const q=fbf[h];q.h+=flc*(d[h]-q.h);q.l+=fhc*(d[h]-q.h-q.l);rv[h]=q.l;y[h]=d[h]}
+   if(mode==1){dl[0].put((z[0]+z[1])*.5+rv[1]*fl);dl[1].put(rv[0]*fr)}
+   else{const mo=(rv[0]+rv[1])*.5;dl[0].put(z[0]+(mode==2?mo:rv[0])*fl);dl[1].put(z[1]+(mode==2?mo:rv[1])*fr)}}
+  else if(fx==3){const W=sr*.04,dt=P('Detune'),base=P('Delay')*sr/1000+2;
+   const r1=2**((Math.round(P('Suara 1'))+dt/100)/12),r2=2**((Math.round(P('Suara 2'))-dt/100)/12);
+   ph+=(1-r1)/W;ph-=Math.floor(ph);ph2+=(1-r2)/W;ph2-=Math.floor(ph2);
+   for(let h=0;h<2;h++){dl[h].put(z[h]);const q=h?ph2:ph,g=Math.sin(Math.PI*q)**2;
+    y[h]=(dl[h].get(base+q*W)*g+dl[h].get(base+(q+.5)%1*W)*(1-g))*P('Level Suara '+(h+1))/100}}
+  else{ph=(ph+rate)%1;
+   for(let h=0;h<2;h++){pre[h].put(z[h]);let v=pre[h].get(pd);
+    for(const a of ap[h]){const o=a.get(a.b.length-2),w=v+o*diff;a.put(w);v=o-w*diff}
+    let sum=0;for(let i=0;i<6;i++){const c=comb[h][i],o=c.cub(lens[h][i]+depth*Math.sin(6.2832*(ph+i/6+h*.25)));
+     c.s+=damp*(o-c.s);c.l+=xo*(c.s-c.l);c.put(v+c.l*G[h][i][1]+(c.s-c.l)*G[h][i][0]);sum+=o}
+    y[h]=sum*.2+v*(1-shape)*.5;const q=f[h];q.a=(q.a||0)+ac*(y[h]-q.a);y[h]+=(y[h]-q.a)*air}}
+  const mid=(y[0]+y[1])/2,side=(y[0]-y[1])/2*width;
+  Y[0][k]=Math.max(-1,Math.min(1,(x[0]*dg+(mid+side)*wg)*out));Y[1][k]=Math.max(-1,Math.min(1,(x[1]*dg+(mid-side)*wg)*out))}
+}
+function init(){if(ctx){ctx.resume();return}ctx=new AudioContext();reset();inp=ctx.createGain();inp.channelCount=2;inp.channelCountMode='explicit';
+ node=ctx.createScriptProcessor(2048,2,2);node.onaudioprocess=process;eqs=EQ.map(()=>{const q=ctx.createBiquadFilter();q.type="peaking";return q});hpn=ctx.createBiquadFilter();hpn.type="highpass";hpn.Q.value=-3;[inp,hpn,...eqs,node,ctx.destination].reduce((a,b)=>(a.connect(b),b));apply();ctx.createMediaElementSource($('au')).connect(inp)}
+// kontrol geser di panel bawah
+function fader(a,get,set){const[n,l,h,,u]=a,lg=l>0&&h/l>=15,w=document.createElement('div');
+ const pos=v=>lg?Math.log(v/l)/Math.log(h/l):(v-l)/(h-l),val_=p=>lg?l*(h/l)**p:l+p*(h-l),L=a[5],txt=()=>`${n}: ${L?L[Math.round(get())]:get().toFixed(h<=10?2:0)} ${u}`;
+ w.innerHTML=`<b></b><input type="range" min="0" max="1000" aria-label="${n}">`;const[b,i]=w.children;b.textContent=txt();i.max=L?h:1000;i.value=L?get():pos(get())*1000;
+ i.oninput=()=>{set(L?+i.value:val_(i.value/1000));showAct();b.textContent=txt();apply()};return w}
+function sheet(items){const e=$('sheet');e.style.maxHeight='';e.textContent='';e.append(...items);const x=document.createElement('button');x.textContent='Selesai';x.style.width='100%';x.onclick=()=>{e.hidden=true;draw()};e.append(x);e.hidden=false}
+function knob(box,a,get,set){const[n,l,h,,u]=a,v=get(),e=document.createElement('button');e.style.cssText='border:0;background:none;padding:0;color:#fff';
+ e.innerHTML=`<div class="d" style="--q:${(v-l)/(h-l)}">${a[5]?a[5][Math.round(v)]:v.toFixed(h<=10?2:0)+' '+u}</div><small>${n}</small>`;
+ e.onclick=()=>sheet([fader(a,get,x=>{set(x);if(!fx&&n=='Time')label()})]);$(box).append(e)}
+function peq(){
+ const C=['#fb7185','#fbbf24','#34d399','#22d3ee','#a78bfa'],oc=new OfflineAudioContext(1,1,48000),W=600,H=340;
+ const cv=document.createElement('canvas');cv.width=W;cv.height=H;cv.style.cssText='width:100%;touch-action:none;background:#0a0e1c;border-radius:10px';cv.setAttribute('aria-label','Grafik PEQ, geser titik');
+ const row=document.createElement('div');row.className='r';row.style.gap='4px';
+ const bw=document.createElement('div');
+ const X=f=>Math.log(f/20)/Math.log(1000)*W,Yg=g=>H/2-g/18*H/2,hz=f=>f<1000?Math.round(f)+' Hz':(f/1000).toFixed(1)+' k';
+ const F=new Float32Array(200).map((_,i)=>20*1000**(i/199)),m=new Float32Array(200),ph=new Float32Array(200);
+ function paint(){const c=cv.getContext('2d'),sum=new Float32Array(200);c.clearRect(0,0,W,H);c.font='16px system-ui';c.lineWidth=1;c.strokeStyle='#26304d';c.fillStyle='#8b95b5';
+  for(const f of[50,100,200,500,1000,2000,5000,10000]){c.beginPath();c.moveTo(X(f),0);c.lineTo(X(f),H);c.stroke();c.fillText(f<1000?f:f/1000+'k',X(f)+3,H-5)}
+  for(const d of[-12,-6,0,6,12]){c.beginPath();c.moveTo(0,Yg(d));c.lineTo(W,Yg(d));c.stroke();c.fillText(d+' dB',4,Yg(d)-3)}
+  EQ.forEach((q,i)=>{const n=oc.createBiquadFilter();n.type='peaking';n.frequency.value=q.f;n.gain.value=q.g;n.Q.value=q.q;n.getFrequencyResponse(F,m,ph);
+   c.beginPath();c.moveTo(0,H/2);F.forEach((f,k)=>{const d=20*Math.log10(m[k]);sum[k]+=d;c.lineTo(X(f),Yg(d))});c.lineTo(W,H/2);c.globalAlpha=.25;c.fillStyle=C[i];c.fill();c.globalAlpha=1});
+  if(hpf>20){const n=oc.createBiquadFilter();n.type='highpass';n.frequency.value=hpf;n.Q.value=-3;n.getFrequencyResponse(F,m,ph);F.forEach((f,k)=>sum[k]+=20*Math.log10(m[k]))}
+  c.beginPath();F.forEach((f,k)=>c.lineTo(X(f),Yg(sum[k])));c.strokeStyle='#fff';c.lineWidth=3;c.stroke();
+  EQ.forEach((q,i)=>{c.beginPath();c.arc(X(q.f),Yg(q.g),i==band?17:12,0,7);c.fillStyle=C[i];c.fill();if(i==band){c.strokeStyle='#fff';c.stroke()}});
+  [...row.children].forEach((b,i)=>{b.setAttribute('aria-pressed',i==band);b.innerHTML=`${i+1}<br>${hz(EQ[i].f)}<br>${EQ[i].g>0?'+':''}${EQ[i].g.toFixed(1)} dB`})}
+ function pick(i){band=i;bw.textContent='';bw.append(fader(['Bandwidth titik '+(i+1)+' (Q)',.3,10,0,''],()=>EQ[i].q,x=>{EQ[i].q=x;paint()}));paint()}
+ EQ.forEach((q,i)=>{const b=document.createElement('button');b.style.cssText=`--k:${C[i]};font-size:12px;padding:6px 0`;b.onclick=()=>pick(i);row.append(b)});
+ let drag=false;
+ const at=e=>{const r=cv.getBoundingClientRect();return[(e.clientX-r.left)/r.width*W,(e.clientY-r.top)/r.height*H]};
+ const move=e=>{const[x,y]=at(e),q=EQ[band];q.f=Math.max(20,Math.min(18000,20*1000**(x/W)));q.g=Math.max(-15,Math.min(15,(H/2-y)/(H/2)*18));apply();paint()};
+ cv.onpointerdown=e=>{const[x,y]=at(e),d=EQ.map(q=>Math.hypot(X(q.f)-x,Yg(q.g)-y)),k=d.indexOf(Math.min(...d));if(d[k]<55){pick(k);drag=true;cv.setPointerCapture(e.pointerId)}};
+ cv.onpointermove=e=>{if(drag)move(e)};cv.onpointerup=cv.onpointercancel=()=>drag=false;
+ const hp=fader(['HPF low cut (20 = mati)',20,500,20,'Hz'],()=>hpf,x=>{hpf=x;paint()});
+ const rs=document.createElement('button');rs.textContent='Reset EQ';rs.style.cssText='--k:#ef4444;width:100%;margin:8px 0';
+ rs.onclick=()=>{[100,300,1000,3000,8000].forEach((f,i)=>Object.assign(EQ[i],{f,g:0,q:1}));hpf=20;apply();peq()};
+ sheet([cv,row,bw,hp,rs]);$('sheet').style.maxHeight='92%';pick(band)}
+$('eqb').onclick=peq;
+function draw(){document.documentElement.style.setProperty('--c',COL[fx]);[...$('pads').children].forEach((b,i)=>b.setAttribute('aria-pressed',i==fx));
+ $('knobs').textContent='';$('top').textContent='';
+ knob('top',['Volume input',-24,12,0,'dB'],()=>vin,v=>vin=v);knob('top',['Mix',0,100,0,'%'],()=>mix,v=>mix=v);knob('top',['Output',-24,12,0,'dB'],()=>vout,v=>vout=v);
+ DEF[fx].forEach((a,i)=>knob('knobs',a,()=>val[fx][i],v=>val[fx][i]=v));$('tap').hidden=fx>0;label()}
+let blink,per;
+function label(){showAct();const T=val[0][0];$('tap').textContent=`Tap tempo ${Math.round(T)} ms`;let q=T;while(q<334)q*=2;if(q===per)return;per=q;pulse()}
+function pulse(){blink?.cancel();blink=$('tap').animate([{background:'#22d3ee',color:'#05060c'},{background:'#151b2e',color:'#fff',offset:.3},{background:'#151b2e',color:'#fff'}],{duration:per,iterations:Infinity})}
+FX.forEach((n,i)=>{const b=document.createElement('button');b.textContent=n;b.style.setProperty('--k',COL[i]);b.onclick=()=>{if(i!==fx){fx=i;reset()}$('pads').hidden=true;draw()};$('pads').append(b)});
+// preset per efek, disimpan di perangkat
+let store={};try{store=JSON.parse(localStorage.getItem('knonpro-preset'))||{}}catch(e){}
+const keep=()=>{try{localStorage.setItem('knonpro-preset',JSON.stringify(store));return true}catch(e){return false}};
+const act=[];
+function showAct(){const q=(store[fx]||[]).find(q=>q.n===act[fx]);const edited=q&&(q.mix!==mix||q.v.some((v,j)=>v!==val[fx][j]));
+ $('act').textContent=q?`Preset: ${q.n}${edited?' (diubah)':''}`:'Preset: belum dipilih'}
+const btn=(t,fn)=>{const b=document.createElement('button');b.textContent=t;b.onclick=fn;return b};
+const title=t=>{const h=document.createElement('b');h.textContent=t;return h};
+const done=()=>{$('sheet').hidden=true;draw()};
+function savePreset(){const list=store[fx]||=[],nm=document.createElement('input');nm.placeholder='Nama preset';nm.maxLength=30;nm.value=act[fx]||'';nm.style.cssText='height:auto;padding:12px;font:inherit;box-sizing:border-box;margin:8px 0';
+ const b=btn('Save',()=>{const n=nm.value.trim()||'Preset '+(list.length+1),d={n,v:[...val[fx]],mix},k=list.findIndex(q=>q.n===n);if(k<0)list.push(d);else list[k]=d;act[fx]=n;if(keep())done();else sheet([title('Tidak bisa disimpan permanen. Preset hanya ada sampai aplikasi ditutup.')])});b.style.width='100%';
+ sheet([title('Save preset '+FX[fx]),nm,b])}
+function recall(){const list=store[fx]||[];
+ const rows=list.map((q,i)=>{const r=document.createElement('div');r.className='r';r.style.marginTop='8px';
+  const load=btn(q.n,()=>{val[fx]=DEF[fx].map((a,j)=>q.v[j]??a[3]);mix=q.mix;act[fx]=q.n;done()});load.setAttribute('aria-pressed',q.n===act[fx]);
+  const del=btn('Hapus',()=>{if(del.textContent!='Yakin?'){del.textContent='Yakin?';return}list.splice(i,1);keep();recall();showAct()});del.style.flex='0 0 90px';r.append(load,del);return r});
+ sheet([title(list.length?'Recall preset '+FX[fx]:'Belum ada preset '+FX[fx]),...rows])}
+$('home').onclick=()=>{const ya=btn('Ya, ke menu utama',()=>{$('sheet').hidden=true;$('pads').hidden=false});ya.style.cssText='--k:#ef4444;width:100%;margin:14px 0';sheet([title('Kembali ke menu utama? Preset yang belum di-Save bisa hilang jika aplikasi ditutup.'),ya]);$('sheet').lastChild.textContent='Batal'};
+// jaga layar tetap menyala dan hidupkan lagi audio yang terhenti
+let lock;const wake=async()=>{try{if(!lock||lock.released)lock=await navigator.wakeLock.request('screen')}catch(e){}if(ctx&&ctx.state!=='running')ctx.resume()};
+document.addEventListener('pointerdown',wake);document.addEventListener('visibilitychange',()=>{if(!document.hidden)wake()});
+$('rcl').onclick=recall;$('sav').onclick=savePreset;
+$('tap').onclick=()=>{const n=performance.now(),g=n-last;last=n;if(g>100&&g<=3000){val[0][0]=g;draw();pulse()}};
+$('by').onclick=()=>{by=!by;$('by').setAttribute('aria-pressed',by)};
+$('test').onclick=()=>{init();const g=ctx.createGain(),n=ctx.currentTime;g.connect(inp);g.gain.setValueAtTime(.4,n);g.gain.exponentialRampToValueAtTime(.001,n+.5);const o=ctx.createOscillator();o.type='triangle';o.frequency.value=330;o.connect(g);o.start();o.stop(n+.5)};
+$('file').onchange=e=>{const f=e.target.files[0];if(!f)return;init();$('au').src=URL.createObjectURL(f);$('au').play().catch(()=>$('st').textContent='Tekan tombol putar.')};
+$('au').onplay=init;
+$('mic').onclick=async()=>{const b=$('mic');if(stream){stream.getTracks().forEach(s=>s.stop());src.disconnect();stream=null;b.setAttribute('aria-pressed',false);return}
+ try{init();stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});src=ctx.createMediaStreamSource(stream);src.connect(inp);b.setAttribute('aria-pressed',true);$('st').textContent='Mikrofon aktif. Pakai headphone.'}
+ catch(e){$('st').textContent='Mikrofon tidak tersedia di sini. Pakai file audio, atau buka halaman ini di Chrome.'}};
+draw();$('pads').hidden=false;
+</script><script>
+if(window.Native){ // di dalam APK: suara diproses C++
+ for(const e of[$('test').parentNode,$('file'),$('au')])e.style.display='none';
+ setInterval(()=>Native.set([fx,mix,vin,vout,by?1:0,hpf,...EQ.flatMap(q=>[q.f,q.g,q.q]),...val[fx]].join()),40);
+ setInterval(()=>$('st').textContent=Native.info(),1000);
+}
+</script></body></html>
