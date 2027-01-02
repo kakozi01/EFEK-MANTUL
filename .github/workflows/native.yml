@@ -4,6 +4,7 @@ jobs:
   apk:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v5
       - uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: 21 }
       - uses: gradle/actions/setup-gradle@v4
@@ -50,32 +51,151 @@ jobs:
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
             <uses-permission android:name="android.permission.RECORD_AUDIO"/>
-            <application android:label="Delay Native" android:theme="@android:style/Theme.Material.NoActionBar">
-              <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait">
+            <uses-permission android:name="android.permission.WAKE_LOCK"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+            <application android:label="KNONpro FX" android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden" android:launchMode="singleTask">
                 <intent-filter>
                   <action android:name="android.intent.action.MAIN"/>
                   <category android:name="android.intent.category.LAUNCHER"/>
                 </intent-filter>
               </activity>
+              <service android:name=".AudioService" android:exported="false" android:foregroundServiceType="microphone"/>
             </application>
           </manifest>
           EOF
           mkdir -p app
+          cat > app/dsp.h <<'EOF'
+          #pragma once
+          #include <algorithm>
+          #include <cmath>
+          #include <vector>
+          // p: 0 fx,1 mix,2 volIn,3 volOut,4 bypass,5 hpf,6..20 PEQ(f,g,q),21.. parameter efek
+          struct Line {
+            std::vector<float> b; int w = 0; float s = 0, l = 0;
+            void init(int n) { b.assign(std::max(n, 8), 0); w = 0; s = l = 0; }
+            void put(float x) { b[w] = x; w = (w + 1) % (int)b.size(); }
+            float get(float d) {
+              int n = b.size(); float p = w - std::min(std::max(d, 2.f), n - 3.f); if (p < 0) p += n;
+              int i = (int)p; float t = p - i;
+              float a = b[(i - 1 + n) % n], c = b[i % n], e = b[(i + 1) % n], g = b[(i + 2) % n];
+              return c + .5f * t * (e - a + t * (2 * a - 5 * c + 4 * e - g + t * (3 * (c - e) + g - a)));
+            }
+          };
+          struct Biquad {
+            float b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, z1 = 0, z2 = 0;
+            void set(bool high, float f, float gain, float q, float sr) {
+              float w = 6.2831853f * std::min(f, sr * .45f) / sr, c = std::cos(w), al = std::sin(w) / (2 * q), A = std::pow(10.f, gain / 40), a0;
+              if (high) { b0 = (1 + c) / 2; b1 = -(1 + c); b2 = b0; a0 = 1 + al; a1 = -2 * c; a2 = 1 - al; }
+              else { b0 = 1 + al * A; b1 = -2 * c; b2 = 1 - al * A; a0 = 1 + al / A; a1 = -2 * c; a2 = 1 - al / A; }
+              b0 /= a0; b1 /= a0; b2 /= a0; a1 /= a0; a2 /= a0;
+            }
+            float run(float x) { float y = b0 * x + z1; z1 = b1 * x - a1 * y + z2; z2 = b2 * x - a2 * y; return y; }
+          };
+          struct Dsp {
+            float sr = 48000, t = 0, tR = 0, ph = 0, ph2 = 0; int last = -1;
+            Line dl[2], pre[2], comb[2][6], ap[2][4];
+            Biquad eq[2][6];
+            struct F { float h = 0, l = 0, a = 0; } in[2], fb[2];
+            void init(float rate) { sr = rate; for (int h = 0; h < 2; h++) { dl[h].init(sr * 9.2f); pre[h].init(sr * .25f); for (auto &c : comb[h]) c.init(sr * .12f); } clear(); last = -1; }
+            void clear() {
+              const float m[4] = {5.f, 3.6f, 1.7f, 1.1f};
+              for (int h = 0; h < 2; h++) {
+                std::fill(dl[h].b.begin(), dl[h].b.end(), 0.f); std::fill(pre[h].b.begin(), pre[h].b.end(), 0.f);
+                for (auto &c : comb[h]) { std::fill(c.b.begin(), c.b.end(), 0.f); c.s = c.l = 0; }
+                for (int i = 0; i < 4; i++) ap[h][i].init(sr * (m[i] + (i == 0 ? h * .3f : i < 3 ? h * .2f : 0)) / 1000);
+                in[h] = F(); fb[h] = F();
+              }
+            }
+            float cf(float hz) { return 1 - std::exp(-6.2831853f * std::min(hz, sr * .45f) / sr); }
+            static float db(float d) { return std::pow(10.f, d / 20); }
+            // in0: input stereo interleaved n frame, o: output stereo
+            void process(const float *x0, float *o, int n, const float *p) {
+              int fx = (int)p[0]; if (fx != last) { clear(); last = fx; }
+              const float *v = p + 21;
+              float m = p[1] / 100, vin = db(p[2]), out = db(p[3]); bool by = p[4] > .5f, hp = p[5] > 20;
+              for (int h = 0; h < 2; h++) {
+                eq[h][0].set(true, std::max(p[5], 20.f), 0, .707f, sr);
+                for (int i = 0; i < 5; i++) eq[h][i + 1].set(false, p[6 + i * 3], p[7 + i * 3], std::max(.1f, p[8 + i * 3]), sr);
+              }
+              float lc = 100, hc = 8000, level = 0, spread = 1;
+              if (fx == 0) { lc = v[5]; hc = v[6]; }
+              else if (fx == 1) { level = v[6]; lc = v[7]; hc = v[8]; spread = v[10] / 100; }
+              else if (fx == 2) { lc = v[6]; hc = v[7]; }
+              else { lc = v[6]; hc = v[7]; spread = v[8] / 100; level = v[9]; }
+              float aLc = cf(lc), aHc = cf(hc), dg = by ? 1 : std::cos(m * 1.5708f), wg = by ? 0 : std::sin(m * 1.5708f) * db(level);
+              float T = 0, T2 = 0, fl = 0, fr = 0, flc = 0, fhc = 0, damp = 1, xo = 0, diff = 0, depth = 0, rate = 0, shape = .5f, pd = 1, air = 0, ac = cf(5000);
+              int mode = 0; float lens[2][6] = {}, G[2][6][2] = {};
+              if (fx == 0) {
+                const float FV[11] = {.25f, 1 / 3.f, .5f, 2 / 3.f, .75f, 1, 1.25f, 1.5f, 2, 2.5f, 3};
+                T = v[0] * FV[(int)std::round(v[2])] * sr / 1000; T2 = (v[0] * FV[(int)std::round(v[3])] + v[4]) * sr / 1000; mode = (int)std::round(v[1]);
+                flc = cf(v[7]); fl = std::min(.98f, v[8] / 100); fr = std::min(.98f, v[9] / 100); fhc = cf(v[10]);
+              } else if (fx < 3) {
+                bool hall = fx == 1;
+                const float H[6] = {29.7f, 37.1f, 41.1f, 43.7f, 47.9f, 53.3f}, P[6] = {17.3f, 21.1f, 25.7f, 28.9f, 33.1f, 37.9f};
+                float size = .4f + v[2] / 100 * 1.4f, dec = v[1], bm = hall ? v[9] : v[8];
+                for (int h = 0; h < 2; h++) for (int i = 0; i < 6; i++) {
+                  float len = sr * ((hall ? H[i] : P[i]) + h * .7f) * size / 1000; lens[h][i] = len;
+                  G[h][i][0] = std::min(.98f, std::pow(10.f, -3 * len / (dec * sr)));
+                  G[h][i][1] = std::min(.98f, std::pow(10.f, -3 * len / (dec * bm * sr)));
+                }
+                damp = v[3] >= 15900 ? 1 : cf(v[3]); air = db(v[4]) - 1; diff = v[5] / 100 * .7f; pd = v[0] * sr / 1000 + 2;
+                xo = cf(hall ? 500 : v[9]); shape = hall ? v[11] / 100 : .5f;
+                depth = (hall ? 30 : v[10]) / 100 * sr * .0008f; rate = (.1f + (hall ? v[12] : v[11]) / 100 * 2) / sr;
+              }
+              for (int k = 0; k < n; k++) {
+                float x[2], y[2] = {0, 0}, z[2];
+                for (int h = 0; h < 2; h++) {
+                  float s = x0[k * 2 + h] * vin;
+                  for (int i = hp ? 0 : 1; i < 6; i++) s = eq[h][i].run(s);
+                  x[h] = s;
+                  F &q = in[h]; q.h += aLc * (s - q.h); q.l += aHc * (s - q.h - q.l); z[h] = q.l;
+                }
+                if (fx == 0) {
+                  t += (T - t) * .0005f; tR += (T2 - tR) * .0005f;
+                  float r[2]; y[0] = dl[0].get(t); y[1] = dl[1].get(tR);
+                  for (int h = 0; h < 2; h++) { F &q = fb[h]; q.h += flc * (y[h] - q.h); q.l += fhc * (y[h] - q.h - q.l); r[h] = q.l; }
+                  if (mode == 1) { dl[0].put((z[0] + z[1]) * .5f + r[1] * fl); dl[1].put(r[0] * fr); }
+                  else { float mo = (r[0] + r[1]) * .5f; dl[0].put(z[0] + (mode == 2 ? mo : r[0]) * fl); dl[1].put(z[1] + (mode == 2 ? mo : r[1]) * fr); }
+                } else if (fx < 3) {
+                  ph += rate; ph -= std::floor(ph);
+                  for (int h = 0; h < 2; h++) {
+                    pre[h].put(z[h]); float s = pre[h].get(pd);
+                    for (auto &a : ap[h]) { float u = a.get(a.b.size() - 3.f), w = s + u * diff; a.put(w); s = u - w * diff; }
+                    float sum = 0;
+                    for (int i = 0; i < 6; i++) {
+                      Line &c = comb[h][i]; float u = c.get(lens[h][i] + depth * std::sin(6.2831853f * (ph + i / 6.f + h * .25f)));
+                      c.s += damp * (u - c.s); c.l += xo * (c.s - c.l); c.put(s + c.l * G[h][i][1] + (c.s - c.l) * G[h][i][0]); sum += u;
+                    }
+                    float u = sum * .2f + s * (1 - shape) * .5f; F &q = in[h]; q.a += ac * (u - q.a); y[h] = u + (u - q.a) * air;
+                  }
+                } else {
+                  float W = sr * .04f, base = v[5] * sr / 1000 + 2;
+                  ph += (1 - std::pow(2.f, (std::round(v[0]) + v[4] / 100) / 12)) / W; ph -= std::floor(ph);
+                  ph2 += (1 - std::pow(2.f, (std::round(v[1]) - v[4] / 100) / 12)) / W; ph2 -= std::floor(ph2);
+                  for (int h = 0; h < 2; h++) {
+                    dl[h].put(z[h]); float q = h ? ph2 : ph, g = std::sin(3.14159265f * q); g *= g;
+                    float q2 = q + .5f; q2 -= std::floor(q2);
+                    y[h] = (dl[h].get(base + q * W) * g + dl[h].get(base + q2 * W) * (1 - g)) * v[2 + h] / 100;
+                  }
+                }
+                float mid = (y[0] + y[1]) / 2, side = (y[0] - y[1]) / 2 * spread;
+                o[k * 2] = std::max(-1.f, std::min(1.f, (x[0] * dg + (mid + side) * wg) * out));
+                o[k * 2 + 1] = std::max(-1.f, std::min(1.f, (x[1] * dg + (mid - side) * wg) * out));
+              }
+            }
+          };
+          EOF
           cat > app/delay.cpp <<'EOF'
           #include <jni.h>
           #include <oboe/Oboe.h>
           #include <atomic>
-          #include <algorithm>
-          #include <cmath>
           #include <cstdio>
-          #include <vector>
-          // 0 timeL, 1 timeR, 2 feedback, 3 mix, 4 volume, 5 lowcut, 6 highcut, 7 pingpong, 8 bypass
-          static std::atomic<float> P[9];
+          #include "dsp.h"
+          static std::atomic<float> P[40];
           struct Engine : oboe::AudioStreamDataCallback {
-            std::shared_ptr<oboe::AudioStream> in, out;
-            std::vector<float> buf[2], tmp;
-            int w = 0, size = 0, ich = 1;
-            float t[2] = {0, 0}, lp[2] = {0, 0}, hp[2] = {0, 0};
+            std::shared_ptr<oboe::AudioStream> in, out; std::vector<float> raw, st; int ich = 1; Dsp dsp;
             bool start() {
               oboe::AudioStreamBuilder o;
               o.setPerformanceMode(oboe::PerformanceMode::LowLatency)->setSharingMode(oboe::SharingMode::Exclusive)
@@ -89,54 +209,31 @@ jobs:
                ->setSampleRateConversionQuality(oboe::SampleRateConversionQuality::Medium)
                ->setInputPreset(oboe::InputPreset::VoicePerformance);
               if (i.openStream(in) != oboe::Result::OK) return false;
-              ich = in->getChannelCount();
-              size = out->getSampleRate() * 4 + 4;
-              for (auto &b : buf) b.assign(size, 0);
-              tmp.assign(8192 * ich, 0);
+              ich = in->getChannelCount(); raw.assign(4096 * ich, 0); st.assign(8192, 0); dsp.init(out->getSampleRate());
               out->setBufferSizeInFrames(out->getFramesPerBurst() * 2);
               return in->requestStart() == oboe::Result::OK && out->requestStart() == oboe::Result::OK;
             }
-            void stop() { if (out) out->close(); if (in) in->close(); out.reset(); in.reset(); }
-            oboe::DataCallbackResult onAudioReady(oboe::AudioStream *s, void *data, int32_t n) override {
+            void stop() { if (out) out->close(); if (in) in->close(); }
+            oboe::DataCallbackResult onAudioReady(oboe::AudioStream *, void *data, int32_t n) override {
+              float p[40]; for (int i = 0; i < 40; i++) p[i] = P[i];
               float *o = static_cast<float *>(data);
-              int m = std::min<int>(n, 8192);
-              // drop backlog so latency does not grow
-              auto avail = in->getAvailableFrames();
-              if (avail && avail.value() > m * 3) in->read(tmp.data(), std::min<int>(avail.value() - m * 2, 8192), 0);
-              auto r = in->read(tmp.data(), m, 0);
-              int got = r ? r.value() : 0;
-              float sr = s->getSampleRate();
-              float fb = P[2], mix = P[3], vol = P[4];
-              float a = 1 - std::exp(-6.2832f * P[6] / sr), c = 1 - std::exp(-6.2832f * P[5] / sr);
-              bool pp = P[7] > 0.5f, by = P[8] > 0.5f;
-              float dryG = by ? 1 : std::cos(mix * 1.5708f), wetG = by ? 0 : std::sin(mix * 1.5708f);
-              for (int k = 0; k < n; k++) {
-                float x[2] = {0, 0}, d[2];
-                if (k < got) { x[0] = tmp[k * ich]; x[1] = tmp[k * ich + (ich > 1 ? 1 : 0)]; }
-                for (int h = 0; h < 2; h++) {
-                  float target = std::min(P[h].load() * sr / 1000, size - 4.f);
-                  t[h] += (target - t[h]) * 0.0005f;
-                  float pos = w - std::max(t[h], 1.f);
-                  if (pos < 0) pos += size;
-                  int i0 = (int)pos % size;
-                  float f = pos - (int)pos;
-                  float y = buf[h][i0] * (1 - f) + buf[h][(i0 + 1) % size] * f;
-                  lp[h] += a * (y - lp[h]);
-                  hp[h] += c * (lp[h] - hp[h]);
-                  d[h] = lp[h] - hp[h];
-                }
-                buf[0][w] = pp ? (x[0] + x[1]) * 0.5f + d[1] * fb : x[0] + d[0] * fb;
-                buf[1][w] = pp ? d[0] * fb : x[1] + d[1] * fb;
-                for (int h = 0; h < 2; h++)
-                  o[k * 2 + h] = std::max(-1.f, std::min(1.f, (x[h] * dryG + d[h] * wetG) * vol));
-                w = (w + 1) % size;
+              for (int done = 0; done < n;) {
+                int m = std::min<int>(n - done, 4096);
+                auto av = in->getAvailableFrames();
+                if (done == 0 && av && av.value() > m * 3) in->read(raw.data(), std::min<int>(av.value() - m * 2, 4096), 0);
+                auto r = in->read(raw.data(), m, 0); int got = r ? r.value() : 0;
+                for (int k = 0; k < m; k++) for (int h = 0; h < 2; h++) st[k * 2 + h] = k < got ? raw[k * ich + (ich > 1 ? h : 0)] : 0;
+                dsp.process(st.data(), o + done * 2, m, p); done += m;
               }
               return oboe::DataCallbackResult::Continue;
             }
           };
           static Engine *e = nullptr;
           #define JNI(r, n) extern "C" JNIEXPORT r JNICALL Java_com_contoh_delaynative_MainActivity_##n
-          JNI(void, set)(JNIEnv *, jobject, jint i, jfloat v) { P[i] = v; }
+          JNI(void, params)(JNIEnv *env, jobject, jfloatArray a) {
+            float p[40]; int n = std::min<int>(env->GetArrayLength(a), 40);
+            env->GetFloatArrayRegion(a, 0, n, p); for (int i = 0; i < n; i++) P[i] = p[i];
+          }
           JNI(void, stop)(JNIEnv *, jobject) { if (e) { e->stop(); delete e; e = nullptr; } }
           JNI(jboolean, start)(JNIEnv *env, jobject o) {
             Java_com_contoh_delaynative_MainActivity_stop(env, o);
@@ -146,12 +243,10 @@ jobs:
             return false;
           }
           JNI(jstring, info)(JNIEnv *env, jobject) {
-            char s[96] = "Berhenti";
-            if (e && e->out && e->in) {
-              auto a = e->out->calculateLatencyMillis();
-              auto b = e->in->calculateLatencyMillis();
-              if (a && b) snprintf(s, sizeof s, "Latensi perkiraan: %.0f ms, input %d channel", a.value() + b.value(), e->ich);
-              else snprintf(s, sizeof s, "Aktif, input %d channel", e->ich);
+            char s[64] = "Terputus";
+            if (e && e->out && e->in && e->out->getState() != oboe::StreamState::Disconnected && e->in->getState() != oboe::StreamState::Disconnected) {
+              auto a = e->out->calculateLatencyMillis(); auto b = e->in->calculateLatencyMillis();
+              if (a && b) snprintf(s, sizeof s, "Aktif, latensi %.0f ms", a.value() + b.value()); else snprintf(s, sizeof s, "Aktif");
             }
             return env->NewStringUTF(s);
           }
@@ -160,121 +255,84 @@ jobs:
           cat > app/src/main/java/com/contoh/delaynative/MainActivity.java <<'EOF'
           package com.contoh.delaynative;
           import android.app.Activity;
+          import android.content.Intent;
           import android.os.*;
-          import android.view.View;
-          import android.widget.*;
-          import java.util.function.IntConsumer;
+          import android.webkit.*;
           public class MainActivity extends Activity {
             static { System.loadLibrary("delay"); }
-            native void set(int i, float v);
+            native void params(float[] p);
             native boolean start();
             native void stop();
             native String info();
-            LinearLayout root, box; Button tap, power; TextView status; SeekBar time;
-            Spinner left, right; boolean on; int ms = 500; long last; float avg;
-            Handler h = new Handler(Looper.getMainLooper());
-            float[] notes = {1f, 0.75f, 0.6667f, 0.5f, 0.25f, 2f};
-            Runnable blink = new Runnable() { public void run() {
-              int p = ms; while (p < 334) p *= 2;
-              tap.setBackground(bg(0xffffa45c, 90));
-              h.postDelayed(() -> tap.setBackground(bg(0xff1d4744, 90)), 90);
-              h.postDelayed(this, p);
+            boolean on; WebView web; Handler h = new Handler(Looper.getMainLooper());
+            Runnable check = new Runnable() { public void run() {
+              if (on && info().equals("Terputus")) start();
+              h.postDelayed(this, 2000);
             }};
-            Runnable poll = new Runnable() { public void run() { status.setText(info()); h.postDelayed(this, 1000); }};
+            public class Bridge {
+              @JavascriptInterface public void set(String s) {
+                String[] a = s.split(",");
+                float[] p = new float[40];
+                for (int i = 0; i < a.length && i < 40; i++) p[i] = Float.parseFloat(a[i]);
+                params(p);
+              }
+              @JavascriptInterface public String info() { return on ? MainActivity.this.info() : "Audio belum aktif"; }
+            }
             protected void onCreate(Bundle b) {
               super.onCreate(b);
-              root = new LinearLayout(this); root.setOrientation(1); root.setPadding(36, 48, 36, 48); box = root;
-              getWindow().getDecorView().setBackgroundColor(0xff081a19);
-              TextView title = text("DELAY STEREO", 28, 0xff4fd1c5); title.setGravity(17);
-              ScrollView sv = new ScrollView(this); sv.addView(root); setContentView(sv);
-              section("Audio");
-              power = button("Mulai", v -> toggle());
-              status = text("", 13, 0xff9fc5c1);
-              section("Tempo");
-              tap = button("Tap tempo", v -> tapped());
-              tap.setTextSize(22); tap.getLayoutParams().height = 180;
-              time = slider("Time", " ms", 100, 2000, 500, x -> { ms = x; times(); });
-              section("Efek");
-              slider("Feedback", "%", 0, 90, 40, x -> set(2, x / 100f));
-              slider("Mix", "%", 0, 100, 100, x -> set(3, x / 100f));
-              slider("Volume out", "%", 0, 150, 100, x -> set(4, x / 100f));
-              slider("Low cut", " Hz", 20, 1000, 100, x -> set(5, x));
-              slider("High cut", " Hz", 1000, 16000, 7000, x -> set(6, x));
-              section("Pola gema");
-              left = spinner("Not kiri", 0); right = spinner("Not kanan", 1);
-              toggleBox("Ping-pong", 7); toggleBox("Bypass", 8);
-              times(); blink.run(); poll.run();
+              float[] mute = new float[40]; mute[4] = 1; mute[5] = 20; params(mute);
+              web = new WebView(this);
+              web.getSettings().setJavaScriptEnabled(true);
+              web.getSettings().setDomStorageEnabled(true);
+              web.addJavascriptInterface(new Bridge(), "Native");
+              web.loadUrl("file:///android_asset/index.html");
+              setContentView(web);
+              if (checkSelfPermission("android.permission.RECORD_AUDIO") != 0)
+                requestPermissions(new String[]{"android.permission.RECORD_AUDIO"}, 1);
             }
-            Button button(String s, View.OnClickListener l) {
-              Button x = new Button(this); x.setText(s); x.setOnClickListener(l); x.setAllCaps(false); x.setTextColor(-1);
-              x.setBackground(bg(0xff0b7a75, 90));
-              box.addView(x, new LinearLayout.LayoutParams(-1, 130)); return x;
+            protected void onResume() {
+              super.onResume();
+              if (!on && checkSelfPermission("android.permission.RECORD_AUDIO") == 0) {
+                Intent svc = new Intent(this, AudioService.class);
+                if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc); else startService(svc);
+                on = start();
+              }
+              h.removeCallbacks(check); h.postDelayed(check, 2000);
             }
-            android.graphics.drawable.GradientDrawable bg(int color, int radius) {
-              android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable();
-              g.setColor(color); g.setCornerRadius(radius); return g;
-            }
-            TextView text(String s, int sp, int color) {
-              TextView t = new TextView(this); t.setText(s); t.setTextSize(sp); t.setTextColor(color);
-              t.setPadding(0, 20, 0, 4); box.addView(t); return t;
-            }
-            void section(String name) {
-              box = new LinearLayout(this); box.setOrientation(1); box.setPadding(36, 20, 36, 32);
-              box.setBackground(bg(0xff102a28, 36));
-              LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2); lp.topMargin = 28;
-              root.addView(box, lp); text(name, 18, 0xffffa45c);
-            }
-            void label(String s) { text(s, 15, 0xffe1f2ef); }
-            SeekBar slider(String name, String unit, int min, int max, int def, IntConsumer f) {
-              TextView t = text("", 15, 0xffe1f2ef);
-              SeekBar s = new SeekBar(this); s.setMax(max - min); s.setPadding(30, 16, 30, 16); box.addView(s);
-              android.content.res.ColorStateList tint = android.content.res.ColorStateList.valueOf(0xff4fd1c5);
-              s.setProgressTintList(tint); s.setThumbTintList(tint);
-              s.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-                public void onProgressChanged(SeekBar a, int p, boolean u) { t.setText(name + ": " + (p + min) + unit); f.accept(p + min); }
-                public void onStartTrackingTouch(SeekBar a) {}
-                public void onStopTrackingTouch(SeekBar a) {}
-              });
-              s.setProgress(def - min); t.setText(name + ": " + def + unit); f.accept(def); return s;
-            }
-            Spinner spinner(String name, int sel) {
-              label(name);
-              Spinner s = new Spinner(this);
-              s.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
-                new String[]{"1/4", "1/8 bertitik", "1/4 triplet", "1/8", "1/16", "1/2"}));
-              s.setSelection(sel); s.setBackground(bg(0xff1d4744, 24)); box.addView(s, new LinearLayout.LayoutParams(-1, 120));
-              s.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-                public void onItemSelected(AdapterView<?> a, View v, int p, long id) { times(); }
-                public void onNothingSelected(AdapterView<?> a) {}
-              });
-              return s;
-            }
-            void toggleBox(String name, int i) {
-              Switch s = new Switch(this); s.setText(name); s.setPadding(0, 24, 0, 0); s.setTextSize(16); box.addView(s);
-              s.setOnCheckedChangeListener((v, c) -> set(i, c ? 1 : 0));
-            }
-            void times() {
-              if (left == null || right == null) return;
-              set(0, ms * notes[left.getSelectedItemPosition()]);
-              set(1, ms * notes[right.getSelectedItemPosition()]);
-            }
-            void tapped() {
-              long now = SystemClock.elapsedRealtime(), gap = now - last; last = now;
-              if (gap > 2200 || gap < 100) { avg = 0; return; }
-              avg = avg == 0 ? gap : (avg + gap) / 2;
-              time.setProgress(Math.min(2000, Math.round(avg)) - 100);
-              h.removeCallbacksAndMessages(null); blink.run(); poll.run();
-            }
-            void toggle() {
-              if (on) { stop(); on = false; }
-              else if (checkSelfPermission("android.permission.RECORD_AUDIO") != 0) {
-                requestPermissions(new String[]{"android.permission.RECORD_AUDIO"}, 1); return;
-              } else { on = start(); if (!on) Toast.makeText(this, "Audio gagal dibuka", 1).show(); }
-              power.setText(on ? "Berhenti" : "Mulai");
-            }
-            protected void onStop() { super.onStop(); if (on) toggle(); }
+            public void onBackPressed() { moveTaskToBack(true); }
+            protected void onDestroy() { h.removeCallbacks(check); on = false; stop(); stopService(new Intent(this, AudioService.class)); super.onDestroy(); }
           }
           EOF
+          mkdir -p app/src/main/java/com/contoh/delaynative
+          cat > app/src/main/java/com/contoh/delaynative/AudioService.java <<'EOF'
+          package com.contoh.delaynative;
+          import android.app.*;
+          import android.content.Intent;
+          import android.os.*;
+          public class AudioService extends Service {
+            public IBinder onBind(Intent i) { return null; }
+                      PowerManager.WakeLock lock;
+            public void onDestroy() { if (lock != null && lock.isHeld()) lock.release(); super.onDestroy(); }
+            public int onStartCommand(Intent i, int flags, int id) {
+              if (lock == null) { lock = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "knonpro:audio"); lock.acquire(); }
+              Notification.Builder b;
+              if (Build.VERSION.SDK_INT >= 26) {
+                getSystemService(NotificationManager.class).createNotificationChannel(
+                  new NotificationChannel("audio", "Audio", NotificationManager.IMPORTANCE_LOW));
+                b = new Notification.Builder(this, "audio");
+              } else b = new Notification.Builder(this);
+              PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+              Notification n = b.setContentTitle("Delay aktif").setContentText("Ketuk untuk membuka")
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now).setContentIntent(open).build();
+              if (Build.VERSION.SDK_INT >= 30) startForeground(1, n, 128);
+              else startForeground(1, n);
+              return START_NOT_STICKY;
+            }
+            public void onTaskRemoved(Intent i) { stopSelf(); android.os.Process.killProcess(android.os.Process.myPid()); }
+          }
+          EOF
+          mkdir -p app/src/main/assets
+          cp knonpro-fx.html app/src/main/assets/index.html
       - name: Build
         run: gradle assembleDebug
       - uses: actions/upload-artifact@v4
